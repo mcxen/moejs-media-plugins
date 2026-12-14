@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "runtime": "moejs",
+  "sources": [
+    {
+      "id": "cum-st",
+      "host": "cum.st",
+      "adapter": "adapters/cum-st.mjs",
+      "widget": "widgets/cum-st/widget.bar",
+      "grouping": "article",
+      "content": "metadata",
+      "navigation": {
+        "vertical": "group",
+        "horizontal": "media"
+      }
+    }
+  ]
+}

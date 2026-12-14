@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "repo": "mcxen/moejs-media-plugins",
+  "updated_at": 1797239130645,
+  "widgets": [
+    {
+      "id": "cum-st-media-groups",
+      "kind": "bar",
+      "name": "cum.st 媒体组",
+      "version": "1.0.0",
+      "author": "mcxen",
+      "category": "media",
+      "icon": "gallery-vertical-end",
+      "description": "将创作者页的文章解析为媒体组，组内左右查看媒体，组间上下切换，底部保留轻量来源控制。",
+      "permissions": [
+        "network"
+      ],
+      "file": "widgets/cum-st/widget.bar",
+      "sha256": "22a0ceab813d2c73f4e6093f719aaf3e07995f9444e4c1785ce733fc758a7ddf"
+    }
+  ]
+}

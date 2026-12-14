@@ -1,0 +1,366 @@
+<bar protocol-version="0" version="1.0.0" id="cum-st-media-groups"
+     title="cum.st 媒体组" category="media" icon="gallery-vertical-end"
+     description="将创作者页的文章解析为媒体组，组内左右查看媒体，组间上下切换，底部保留轻量来源控制。"
+     refresh="30m" material="glass">
+  <permissions>
+    <network origin="https://cum.st" />
+    <network origin="https://*.cum.st" />
+  </permissions>
+  <inputs>
+    <input name="creator_url" type="text" label="创作者页面"
+           default="https://cum.st/creators/onlyfans/64147867"
+           help="只读取公开页面结构和媒体地址，不绕过登录或付费墙。" required="true" />
+  </inputs>
+  <script><![CDATA[
+    const BASE = "https://cum.st";
+    const MAX_GROUPS = 60;
+    const nav = $ui.createNav("list");
+    let groups = [];
+    let currentGroup = 0;
+    let currentMedia = 0;
+    let loading = false;
+    let lastError = "";
+
+    const postHref = /<a\b[^>]*href\s*=\s*["']([^"']*\/post\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    const mediaTag = /<(img|video|source)\b([^>]*)>/gi;
+    const attribute = /([:\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+
+    function decode(value) {
+      return String(value || "")
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+        .replace(/&#([0-9]+);/g, (_, number) => String.fromCodePoint(Number(number)))
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&amp;/gi, "&");
+    }
+
+    function attrs(raw) {
+      const result = {};
+      attribute.lastIndex = 0;
+      for (let match; (match = attribute.exec(raw));) {
+        result[match[1].toLowerCase()] = decode(match[2] ?? match[3]);
+      }
+      return result;
+    }
+
+    function absolute(raw, base) {
+      const value = decode(raw).trim();
+      if (!value || /^(?:javascript|data):/i.test(value)) return "";
+      try { return new URL(value, base).href; } catch (_) { return ""; }
+    }
+
+    function firstImage(fragment, base) {
+      mediaTag.lastIndex = 0;
+      for (let match; (match = mediaTag.exec(fragment));) {
+        const values = attrs(match[2]);
+        const source = values.src || values["data-src"] || values["data-lazy-src"] || values["data-original"];
+        if (source) return absolute(source, base);
+      }
+      return "";
+    }
+
+    function unique(items) {
+      const seen = new Set();
+      return items.filter((item) => {
+        const key = item.type + ":" + item.url;
+        if (!item.url || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+
+    function parseCreatorPage(html, baseURL) {
+      const output = [];
+      const seen = new Set();
+      postHref.lastIndex = 0;
+      for (let match; (match = postHref.exec(html));) {
+        const url = absolute(match[1], baseURL);
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        output.push({
+          id: url.split("/").filter(Boolean).pop() || String(output.length + 1),
+          url,
+          cover: firstImage(match[2], baseURL),
+          content: [],
+          media: null
+        });
+      }
+      return output.slice(0, MAX_GROUPS);
+    }
+
+    function parseArticlePage(html, pageURL) {
+      const media = [];
+      mediaTag.lastIndex = 0;
+      for (let match; (match = mediaTag.exec(html));) {
+        const tag = match[1].toLowerCase();
+        const values = attrs(match[2]);
+        const source = values.src || values["data-src"] || values["data-lazy-src"] || values["data-original"];
+        const poster = absolute(values.poster || values["data-poster"], pageURL);
+        if (tag === "video" && poster) media.push({ type: "image", url: poster, role: "poster", poster: "" });
+        if (source) media.push({
+          type: tag === "img" ? "image" : "video",
+          url: absolute(source, pageURL),
+          poster,
+          role: tag === "source" ? "video-source" : tag
+        });
+      }
+      const content = [...html.matchAll(/<(?:p|figcaption|time)\b[^>]*>([\s\S]*?)<\/(?:p|figcaption|time)>/gi)]
+        .map((match) => decode(match[1].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      return { media: unique(media), content };
+    }
+
+    let activeRequests = 0;
+    let nextRequestAt = 0;
+    const requestQueue = [];
+    function scheduleRequest(work) {
+      return new Promise((resolve, reject) => {
+        requestQueue.push(() => Promise.resolve().then(work).then(resolve, reject));
+        drainRequests();
+      });
+    }
+    function drainRequests() {
+      while (activeRequests < 2 && requestQueue.length) {
+        const work = requestQueue.shift();
+        activeRequests++;
+        work().finally(() => { activeRequests--; drainRequests(); });
+      }
+    }
+    function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+    async function requestHTML(url) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const wait = Math.max(0, nextRequestAt - Date.now());
+        nextRequestAt = Date.now() + wait + 450;
+        if (wait) await sleep(wait);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const response = await scheduleRequest(() => fetch(url, {
+            headers: { Accept: "text/html,application/xhtml+xml" },
+            signal: controller.signal
+          }));
+          if (!response.ok) {
+            if ((response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500) && attempt < 3) {
+              await sleep(Math.min(8000, 350 * (2 ** attempt)));
+              continue;
+            }
+            throw new Error("HTTP " + response.status);
+          }
+          return await response.text();
+        } catch (error) {
+          if (attempt >= 3) throw error;
+          await sleep(Math.min(8000, 350 * (2 ** attempt)));
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      throw new Error("request retries exhausted");
+    }
+
+    function creatorURL(env) {
+      const raw = env && env.inputs && env.inputs.creator_url ? String(env.inputs.creator_url) : "";
+      return absolute(raw || "https://cum.st/creators/onlyfans/64147867", BASE);
+    }
+
+    async function refreshGroups(env) {
+      if (loading) return;
+      loading = true;
+      lastError = "";
+      $metrix.invalidate();
+      try {
+        const html = await requestHTML(creatorURL(env));
+        groups = parseCreatorPage(html, creatorURL(env));
+        if (!groups.length) throw new Error("没有找到文章媒体组");
+        currentGroup = Math.min(currentGroup, groups.length - 1);
+        currentMedia = 0;
+        await loadGroup(currentGroup);
+      } catch (error) {
+        lastError = String(error && error.message ? error.message : error);
+      } finally {
+        loading = false;
+        $metrix.invalidate();
+      }
+    }
+
+    async function loadGroup(index) {
+      const group = groups[index];
+      if (!group || group.media) return;
+      try {
+        const html = await requestHTML(group.url);
+        const parsed = parseArticlePage(html, group.url);
+        group.media = parsed.media;
+        group.content = parsed.content;
+        if (!group.cover) group.cover = group.media.find((item) => item.url)?.url || "";
+      } catch (error) {
+        group.media = [];
+        lastError = String(error && error.message ? error.message : error);
+      }
+      $metrix.invalidate();
+    }
+
+    function openGroup(index) {
+      currentGroup = Math.max(0, Math.min(groups.length - 1, index));
+      currentMedia = 0;
+      void loadGroup(currentGroup);
+      nav.push("detail", { index: currentGroup });
+    }
+
+    function stepGroup(delta) {
+      if (!groups.length) return;
+      currentGroup = (currentGroup + delta + groups.length) % groups.length;
+      currentMedia = 0;
+      void loadGroup(currentGroup);
+      $metrix.invalidate();
+    }
+
+    function stepMedia(delta) {
+      const group = groups[currentGroup];
+      if (!group || !group.media || !group.media.length) return;
+      currentMedia = (currentMedia + delta + group.media.length) % group.media.length;
+      $metrix.invalidate();
+    }
+
+    function current() {
+      const group = groups[currentGroup];
+      if (!group) return null;
+      const media = group.media || [];
+      return { group, item: media[Math.min(currentMedia, Math.max(0, media.length - 1))] };
+    }
+
+    function mediaNode(group, item) {
+      const source = item && (item.type === "image" ? item.url : (item.poster || group.cover));
+      if (!source) {
+        return h("Column", { height: 230, alignItems: "center", justifyContent: "center", gap: 8 },
+          h("Icon", { name: "film", fontSize: 34, textColor: "textMuted" }),
+          h("Text", { fontSize: 12, textColor: "textMuted" }, "视频媒体入口已就绪")
+        );
+      }
+      return h("Image", {
+        key: "media:" + group.id + ":" + (item ? item.url : ""),
+        src: source,
+        referer: BASE,
+        width: 328,
+        height: 230,
+        radius: 16,
+        fit: "cover",
+        borderWidth: 1,
+        borderColor: "borderSubtle",
+        onClick: () => $metrix.openURL(item && item.url ? item.url : group.url)
+      });
+    }
+
+    function control(icon, label, onClick) {
+      return $ui.iconButton({ icon, tooltip: label, onClick });
+    }
+
+    function renderList() {
+      return {
+        title: "文章媒体组",
+        subtitle: groups.length ? groups.length + " 组" : (loading ? "正在读取…" : "等待来源"),
+        body: [
+          lastError ? $ui.staleError(lastError) : null,
+          ...groups.map((group, index) => $ui.navRow({
+            key: group.id,
+            icon: "images",
+            iconPlain: true,
+            title: "媒体组 " + String(index + 1).padStart(2, "0"),
+            subtitle: group.media ? group.media.length + " 个媒体" : "点击载入媒体组",
+            value: String(index + 1).padStart(2, "0"),
+            onClick: () => openGroup(index)
+          }))
+        ].filter(Boolean)
+      };
+    }
+
+    function renderDetail(params) {
+      const rawIndex = params && params.index != null ? Number(params.index) : currentGroup;
+      const index = Math.max(0, Math.min(groups.length - 1, rawIndex));
+      if (index !== currentGroup) {
+        currentGroup = index;
+        currentMedia = 0;
+        void loadGroup(currentGroup);
+      }
+      const state = current();
+      if (!state) return { title: "媒体组", backLabel: "返回", body: [h("Text", { textColor: "textMuted" }, "暂无媒体组")] };
+      const group = state.group;
+      const media = group.media || [];
+      const item = state.item;
+      return {
+        title: "媒体组 " + String(currentGroup + 1).padStart(2, "0"),
+        subtitle: media.length ? (currentMedia + 1) + " / " + media.length : "载入媒体…",
+        backLabel: "返回",
+        actions: [
+          $ui.iconButton({
+            icon: "external-link",
+            tooltip: "打开原页面",
+            onClick: () => $metrix.openURL(group.url)
+          })
+        ],
+        body: [
+          lastError ? $ui.staleError(lastError) : null,
+          mediaNode(group, item),
+          h("Text", {
+            fontSize: 11,
+            textColor: "textFaint",
+            maxLines: 1
+          }, group.content && group.content.length ? "content 元数据已解析" : "content 未展开"),
+          h("Row", { fillWidth: true, alignItems: "center", gap: 4 },
+            control("chevron-left", "组内上一张", () => stepMedia(-1)),
+            h("Text", { fontSize: 11.5, textColor: "textMuted", fontFeatures: "tnum" }, (currentMedia + 1) + " / " + Math.max(1, media.length)),
+            control("chevron-right", "组内下一张", () => stepMedia(1)),
+            h("Spacer"),
+            control("chevron-up", "上一个媒体组", () => stepGroup(-1)),
+            control("chevron-down", "下一个媒体组", () => stepGroup(1))
+          ),
+          h("Row", { fillWidth: true, gap: 6 },
+            h("Button", {
+              grow: 1,
+              variant: "soft",
+              fontSize: 11.5,
+              onClick: () => $metrix.openURL(group.url)
+            }, "打开文章"),
+            h("Button", {
+              variant: "ghost",
+              fontSize: 11.5,
+              onClick: () => void loadGroup(currentGroup)
+            }, "刷新媒体")
+          )
+        ].filter(Boolean)
+      };
+    }
+
+    export default {
+      async scheduled(env) { await refreshGroups(env); },
+      render(env) {
+        if (!groups.length && !loading && !lastError) void refreshGroups(env);
+        const state = current();
+        const title = state ? (currentGroup + 1) + "/" + groups.length : "cum";
+        return {
+          tray: {
+            title,
+            icon: "lucide:film",
+            tooltip: "cum.st 媒体组",
+            menu: [
+              { label: "打开媒体组", onClick: () => $metrix.openDetail() },
+              { label: "刷新列表", onClick: () => void refreshGroups(env) }
+            ]
+          },
+          panel: $ui.navStack(nav, {
+            list: () => renderList(),
+            detail: (params) => renderDetail(params)
+          }, {
+            preferredWidth: 356,
+            preferredHeight: 530,
+            stableSize: true,
+            padding: [10, 16, 16, 16],
+            gap: 11,
+            safeArea: true
+          })
+        };
+      }
+    };
+  ]]></script>
+</bar>
